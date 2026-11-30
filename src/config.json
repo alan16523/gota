@@ -16,7 +16,7 @@
   "PL_TARGET_DENSITY_PCT": 60,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
-  "//": "The value is in nanoseconds, so 20ns == 50MHz. Centinela-CO runs at 32768 Hz: 100 ns leaves a huge margin.",
+  "//": "The value is in nanoseconds, so 20ns == 50MHz. Gota runs at 32768 Hz: 100 ns leaves a huge margin.",
   "CLOCK_PERIOD": 100,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",

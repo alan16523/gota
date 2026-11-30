@@ -1,340 +1,198 @@
 /*
- * Centinela-CO: dual-channel fail-safe decision core for gas space heaters.
- *
- * Reads a carbon-monoxide concentration that an external front end has already
- * digitised (8 bits, 2 ppm per LSB), integrates the dose above a 40 ppm
- * baseline and removes the permission to keep the gas valve open when the
- * dose reaches 2880 ppm*min. With one sample per second that single number
- * places the trip inside the UL 2034 response windows: 8 min at 400 ppm,
- * 26 min at 150 ppm and 96 min at 70 ppm, and never at 30 ppm.
- *
- * Safety structure (didactic, NOT a certified safety component):
- *   - two diverse channels (true and one's-complement arithmetic) compared
- *     every clock; any disagreement latches FAULT;
- *   - the valve permission is dynamic: two quadrature square waves that only
- *     keep toggling while BOTH channels independently agree it is safe;
- *   - start-up self-test proves that the trip path and the comparator work
- *     before the valve can be opened for the first time;
- *   - windowed watchdog on the samples really taken (0.75 s to 1.5 s);
- *   - 64 clean samples are required before every first permission, and the
- *     trip is latched until a manual re-arm with the dose below one half.
- *
  * Copyright (c) 2026 Equipo UTCJ - IEEE Open Silicon Bootcamp 2026
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Gota: water-leak flag for a pulse-output water meter.
+ *
+ * The day is split into 96 intervals of 15 minutes. An interval is "wet" when
+ * the meter gave at least one pulse in it. The chip keeps the last 96
+ * intervals in a shift register and publishes how many of them were wet:
+ *
+ *   96 of 96  -> continuous leak (the water never stopped for a whole day)
+ *   50 to 95  -> intermittent leak
+ *
+ * The count is not kept incrementally: after every interval the register is
+ * rotated once around and its ones are counted again, so a corrupted counter
+ * heals at the next interval. The same rotation is sent out bit by bit
+ * (WIN_VALID / WIN_DATA) for a data logger.
+ *
+ * Teaching design. It cannot tell a leak from a legitimate continuous use
+ * (evaporative cooler, drip irrigation).
  */
 
 `default_nettype none
 
-module tt_um_utcj_centinela_co (
-    input  wire [7:0] ui_in,    // CO reading, 2 ppm per LSB (0..510 ppm)
-    output wire [7:0] uo_out,   // [6:0] 7-segment a..g, [7] dp = valve permitted
-    input  wire [7:0] uio_in,   // [0] strobe  [1] rearm  [2] demo  [3] chain_ok
-    output wire [7:0] uio_out,  // [4] valve_a [5] valve_b [6] alarm [7] fault
-    output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered
+module tt_um_alan16523_gota (
+    input  wire [7:0] ui_in,    // [0] pulse [1] clear [2] demo [3] units [4] raw [5] shut_en
+    output wire [7:0] uo_out,   // [6:0] 7-segment a..g, [7] dp = flow seen in this interval
+    input  wire [7:0] uio_in,   // not used
+    output wire [7:0] uio_out,  // [0] pulse_db [1] warn [2] leak [3] close
+                                // [4] tick [5] win_valid [6] win_data [7] heartbeat
+    output wire [7:0] uio_oe,
+    input  wire       ena,
     input  wire       clk,      // 32768 Hz
-    input  wire       rst_n     // reset_n - low to reset
+    input  wire       rst_n
 );
 
-  // ------------------------------------------------------------------
-  // Constants (2 ppm per LSB, one sample per second)
-  // ------------------------------------------------------------------
-  localparam [7:0]  C0   = 8'd20;        // 40 ppm baseline: below it the dose decays
-  localparam [16:0] TH   = 17'd86400;    // trip dose = 2880 ppm*min above baseline
-  localparam [16:0] TH2  = 17'd43200;    // half dose: re-arm limit
-  localparam [16:0] MAXV = 17'h1FFFF;
-  localparam [16:0] BLO  = MAXV - TH;    // channel B value that means "trip"
-  localparam [16:0] BLO2 = MAXV - TH2;   // channel B value that means "half dose"
+  localparam [6:0] N         = 7'd96;    // intervals in the window (24 h)
+  localparam [9:0] SECS      = 10'd900;  // seconds per interval (15 min)
+  localparam [3:0] WARN_TENS = 4'd5;     // 50 wet intervals or more: intermittent leak
+  localparam [3:0] FULL_TENS = 4'd9;     // 96 wet intervals: continuous leak
+  localparam [3:0] FULL_UNIT = 4'd6;
 
-  localparam S_BT = 0;     // self-test 1: both channels must reach the trip dose
-  localparam S_BC = 1;     // self-test 2: the comparator must see a forced mismatch
-  localparam S_STBY = 2;   // valve closed, waiting for clean air and a manual re-arm
-  localparam S_RUN = 3;    // valve permitted
-  localparam S_TRIP = 4;   // dose reached: valve closed, alarm on
-  localparam S_FAULT = 5;  // internal or sensor fault: valve closed until reset
-
-  // ------------------------------------------------------------------
-  // Reset: asynchronous assert (outputs go safe without a clock),
-  // synchronous release.
-  // ------------------------------------------------------------------
+  // ---------------------------------------------------------------- reset
   reg [1:0] rst_sync;
   always @(posedge clk or negedge rst_n)
     if (!rst_n) rst_sync <= 2'b00;
     else        rst_sync <= {rst_sync[0], 1'b1};
   wire rstn = rst_sync[1];
 
-  // ------------------------------------------------------------------
-  // Time base
-  // ------------------------------------------------------------------
-  reg [12:0] pre;
+  // ------------------------------------------------------------ time base
+  reg [14:0] pre;
   always @(posedge clk or negedge rstn)
-    if (!rstn) pre <= 13'd0;
-    else       pre <= pre + 13'd1;
+    if (!rstn) pre <= 15'd0;
+    else       pre <= pre + 15'd1;
+  wire t256 = &pre[6:0];     // 256 Hz: debounce sampling
+  wire t4   = &pre[12:0];    // 4 Hz: clear-button hold
+  wire t1   = &pre[14:0];    // 1 Hz
 
-  wire t64    = &pre[8:0];  // 64 Hz tick
-  wire t_ring = &pre[2:0];  // 4096 Hz tick for the valve ring
-
-  // ------------------------------------------------------------------
-  // Input synchronisers
-  // ------------------------------------------------------------------
-  reg [7:0] ui_s;
-  reg [2:0] stb_s, arm_s;
-  reg [1:0] chn_s, dem_s;
+  // --------------------------------------------------------------- inputs
+  reg [1:0] pul_s, clr_s, dem_s, en_s, shw_s;
   always @(posedge clk or negedge rstn)
     if (!rstn) begin
-      ui_s  <= 8'h00;
-      stb_s <= 3'b000;
-      arm_s <= 3'b000;
-      chn_s <= 2'b00;
-      dem_s <= 2'b00;
+      pul_s <= 2'b00; clr_s <= 2'b00; dem_s <= 2'b00; en_s <= 2'b00; shw_s <= 2'b00;
     end else begin
-      ui_s  <= ui_in;
-      stb_s <= {stb_s[1:0], uio_in[0]};
-      arm_s <= {arm_s[1:0], uio_in[1]};
-      dem_s <= {dem_s[0], uio_in[2]};
-      chn_s <= {chn_s[0], uio_in[3]};
+      pul_s <= {pul_s[0], ui_in[0]};
+      clr_s <= {clr_s[0], ui_in[1]};
+      dem_s <= {dem_s[0], ui_in[2]};
+      en_s  <= {en_s[0],  ui_in[5]};
+      shw_s <= ui_in[4:3];           // display selection only: one stage is enough
+    end
+  wire demo    = dem_s[1];
+  wire shut_en = en_s[1];
+
+  // Debounce: three equal samples at 256 Hz (about 12 ms) change the level.
+  // The first level seen after reset only sets the starting point (pul_v), so
+  // a meter that rests with its contact closed does not count as flow. The
+  // history resets to 101, which is neither level: "low" needs three real samples.
+  reg  [2:0] pul_h;
+  reg        pul_d, pul_v;
+  wire       pul_hi = (pul_h == 3'b111);
+  wire       pul_lo = (pul_h == 3'b000);
+  wire       pulse  = t256 & pul_hi & ~pul_d & pul_v;   // one clock per accepted pulse
+  always @(posedge clk or negedge rstn)
+    if (!rstn) begin pul_h <= 3'b101; pul_d <= 1'b0; pul_v <= 1'b0; end
+    else if (t256) begin
+      pul_h <= {pul_h[1:0], pul_s[1]};
+      if (pul_hi)      begin pul_d <= 1'b1; pul_v <= 1'b1; end
+      else if (pul_lo) begin pul_d <= 1'b0; pul_v <= 1'b1; end
     end
 
-  wire stb_rise = stb_s[1] & ~stb_s[2];
-  wire arm_rise = arm_s[1] & ~arm_s[2];
-  wire chain_ok = chn_s[1];
-
-  // A re-arm press counts only if the button has been quiet for 0.5 s,
-  // so contact bounce cannot act as two presses.
-  reg  [4:0] arm_hold;
-  wire       arm_ok = arm_rise & (arm_hold == 5'd0);
+  // CLEAR must be held for about one second (four 4 Hz ticks).
+  reg  [2:0] clr_h;
+  wire       clr_evt = t4 & clr_s[1] & (clr_h == 3'd3);
   always @(posedge clk or negedge rstn)
-    if (!rstn)                        arm_hold <= 5'd0;
-    else if (arm_rise)                arm_hold <= 5'd31;
-    else if (t64 & (arm_hold != 5'd0)) arm_hold <= arm_hold - 5'd1;
+    if (!rstn)                      clr_h <= 3'd0;
+    else if (!clr_s[1])             clr_h <= 3'd0;
+    else if (t4 & (clr_h != 3'd4))  clr_h <= clr_h + 3'd1;
 
-  // ------------------------------------------------------------------
-  // State register (one-hot, with an illegal-state check)
-  // ------------------------------------------------------------------
-  (* fsm_encoding = "none" *) reg [5:0] st;
-  reg [8:0] bcnt;
-  reg       demo_q;
+  // ------------------------------------------------------- interval timer
+  // Field mode: 900 s. Demo mode: 1 s (one day in 96 s).
+  reg  [9:0] sec;
+  wire       iv_end = t1 & (demo | (sec >= SECS - 10'd1));
+  always @(posedge clk or negedge rstn)
+    if (!rstn)                 sec <= 10'd0;
+    else if (clr_evt | iv_end) sec <= 10'd0;
+    else if (t1)               sec <= sec + 10'd1;
 
-  wire in_bist = st[S_BT] | st[S_BC];
-  wire onehot_ok = (st == 6'b000001) | (st == 6'b000010) | (st == 6'b000100) |
-                   (st == 6'b001000) | (st == 6'b010000) | (st == 6'b100000);
+  // ------------------------------------------------- window and recount
+  reg  [95:0] win;            // win[0] newest interval, win[95] oldest
+  reg         wet;            // a pulse was seen in the interval in progress
+  reg         busy;           // the window is rotating (recount or flush)
+  reg         flush;          // the rotation feeds zeros: clears the window
+  reg  [6:0]  pos;
+  reg  [3:0]  cu, ct;         // count being built, BCD
+  reg  [3:0]  units, tens;    // published count, BCD
+  reg         leak, warn;     // published flags, written together with the count
+  reg         tick;           // toggles every time an interval is recorded
 
-  // ------------------------------------------------------------------
-  // Sampling. Normal mode: one sample per external strobe.
-  // Demo mode: one sample per 64 Hz tick (time runs 64 times faster).
-  // ------------------------------------------------------------------
-  reg       upd_qa, upd_qbn; // one update flag per channel (B's is active low)
-  reg [7:0] co_a;            // channel A copy of the reading
-  reg [7:0] co_bn;           // channel B copy, stored inverted
-
-  wire samp = ~in_bist & (demo_q ? t64 : stb_rise);
+  wire        fb      = win[95] & ~flush;
+  wire        cu_nine = (cu == 4'd9);
+  wire [3:0]  cu_n    = !fb ? cu : (cu_nine ? 4'd0 : cu + 4'd1);
+  wire [3:0]  ct_n    = (fb & cu_nine) ? ct + 4'd1 : ct;
+  wire        full_n  = (ct_n == FULL_TENS) & (cu_n == FULL_UNIT);
 
   always @(posedge clk or negedge rstn)
     if (!rstn) begin
-      co_a    <= 8'h00;
-      co_bn   <= 8'hFF;
-      upd_qa  <= 1'b0;
-      upd_qbn <= 1'b1;
+      win <= 96'd0; wet <= 1'b0; busy <= 1'b0; flush <= 1'b0; pos <= 7'd0;
+      cu <= 4'd0; ct <= 4'd0; units <= 4'd0; tens <= 4'd0;
+      leak <= 1'b0; warn <= 1'b0; tick <= 1'b0;
+    end else if (clr_evt) begin
+      // CLEAR: the count and the flags drop now (so the shut-off order cannot
+      // latch again), the window is flushed in the next 96 clock cycles and
+      // the interval in progress is discarded.
+      busy <= 1'b1; flush <= 1'b1; pos <= 7'd0;
+      cu <= 4'd0; ct <= 4'd0; wet <= 1'b0;
+      units <= 4'd0; tens <= 4'd0; leak <= 1'b0; warn <= 1'b0;
     end else begin
-      upd_qa  <= samp;
-      upd_qbn <= ~samp;
-      if (samp) begin
-        co_a  <= ui_s;
-        co_bn <= ~ui_s;
+      if (pulse) wet <= 1'b1;
+      if (busy) begin
+        win <= {win[94:0], fb};
+        cu  <= cu_n;
+        ct  <= ct_n;
+        pos <= pos + 7'd1;
+        if (pos == N - 7'd1) begin
+          busy <= 1'b0; flush <= 1'b0; pos <= 7'd0;
+          units <= cu_n; tens <= ct_n;
+          leak  <= full_n;
+          warn  <= (ct_n >= WARN_TENS) & ~full_n;
+        end
+      end else if (iv_end) begin
+        win   <= {win[94:0], wet};
+        wet   <= pulse;              // a pulse on this very clock opens the new interval
+        busy  <= 1'b1; flush <= 1'b0; pos <= 7'd0;
+        cu <= 4'd0; ct <= 4'd0;
+        tick  <= ~tick;
       end
     end
 
-  // The watchdog is fed by the fact that BOTH channels took a sample.
-  wire kick = upd_qa & ~upd_qbn;
-
-  // During the self-test the inputs are forced and every clock is a sample.
-  wire       upd_a = in_bist | upd_qa;
-  wire       upd_b = in_bist | ~upd_qbn;
-  wire [7:0] a_in  = in_bist ? 8'hFF : co_a;
-  wire [7:0] b_inn = st[S_BT] ? 8'h00 : (st[S_BC] ? 8'hFF : co_bn);
-  wire       clr;
-
-  // ------------------------------------------------------------------
-  // Channel A: dose counts up from 0 and holds once the trip dose is reached
-  // ------------------------------------------------------------------
-  reg  [16:0] acc_a;
-  wire        trip_a = (acc_a >= TH);
-  wire        warn_a = (acc_a >= TH2);
-  wire        a_hi   = (a_in >= C0);
-  wire [7:0]  a_up   = a_in - C0;
-  wire [7:0]  a_dn   = (C0 - a_in + 8'd1) >> 1;          // decays at half rate, never 0
-  wire [8:0]  a_dlt  = a_hi ? {1'b0, a_up} : (9'd0 - {1'b0, a_dn});
-  wire [17:0] a_nxt  = {1'b0, acc_a} + {{9{a_dlt[8]}}, a_dlt};
-
+  // Shut-off order: latched on a continuous leak, released only by CLEAR.
+  reg shut;
   always @(posedge clk or negedge rstn)
-    if (!rstn)    acc_a <= 17'd0;
-    else if (clr) acc_a <= 17'd0;
-    else if (upd_a & ~(a_hi & trip_a))                   // hold once tripped
-      acc_a <= a_nxt[17] ? 17'd0 : a_nxt[16:0];          // never below zero
+    if (!rstn)               shut <= 1'b0;
+    else if (clr_evt)        shut <= 1'b0;
+    else if (leak & shut_en) shut <= 1'b1;
 
-  // ------------------------------------------------------------------
-  // Channel B: same dose held as its one's complement (counts down from
-  // MAXV to BLO). Different arithmetic and different registers; its copy of
-  // the reading is stored inverted.
-  // ------------------------------------------------------------------
-  reg  [16:0] acc_b;
-  wire        trip_b = (acc_b <= BLO);
-  wire        warn_b = (acc_b <= BLO2);
-  wire [7:0]  b_in   = ~b_inn;
-  wire        b_hi   = (b_in >= C0);
-  wire [7:0]  b_up   = b_in - C0;
-  wire [7:0]  b_dn   = (C0 - b_in + 8'd1) >> 1;
-  wire [8:0]  b_dlt  = b_hi ? {1'b0, b_up} : (9'd0 - {1'b0, b_dn});
-  wire [17:0] b_nxt  = {1'b0, acc_b} - {{9{b_dlt[8]}}, b_dlt};
-
-  always @(posedge clk or negedge rstn)
-    if (!rstn)    acc_b <= MAXV;
-    else if (clr) acc_b <= MAXV;
-    else if (upd_b & ~(b_hi & trip_b))
-      acc_b <= b_nxt[17] ? MAXV : b_nxt[16:0];           // never above MAXV
-
-  // The two channels must always hold complementary values.
-  wire mism = (acc_a != ~acc_b);
-
-  // ------------------------------------------------------------------
-  // Windowed watchdog on the samples actually taken by both channels.
-  // Field mode: the period must be 0.75 s .. 1.5 s, which keeps the trip
-  // times inside the UL 2034 windows. Demo mode: only the 1.5 s time-out
-  // applies (samples come from the internal 64 Hz tick).
-  // ------------------------------------------------------------------
-  reg [7:0] wcnt;
-  reg       wd_armed, wd_fault;
-  always @(posedge clk or negedge rstn)
-    if (!rstn) begin
-      wcnt     <= 8'd0;
-      wd_armed <= 1'b0;
-      wd_fault <= 1'b0;
-    end else if (in_bist) begin
-      wcnt <= 8'd0;
-    end else if (kick) begin
-      if (~demo_q & wd_armed & (wcnt < 8'd48)) wd_fault <= 1'b1;  // faster than 0.75 s
-      wd_armed <= 1'b1;
-      wcnt     <= 8'd0;
-    end else if (t64) begin
-      if (wcnt >= 8'd96) wd_fault <= 1'b1;                        // no sample for 1.5 s
-      else               wcnt <= wcnt + 8'd1;
-    end
-
-  // ------------------------------------------------------------------
-  // Clean-air check: 64 consecutive samples below the baseline are needed
-  // before the valve can be permitted. It runs again after every reset,
-  // so cycling the power cannot be used to relight while CO is present.
-  // ------------------------------------------------------------------
-  reg  [6:0] clean;
-  wire       air_ok = clean[6];
-  always @(posedge clk or negedge rstn)
-    if (!rstn)                 clean <= 7'd0;
-    else if (in_bist)          clean <= 7'd0;
-    else if (upd_qa) begin
-      if (a_hi)                clean <= 7'd0;
-      else if (!air_ok)        clean <= clean + 7'd1;
-    end
-
-  // ------------------------------------------------------------------
-  // Supervisor
-  // ------------------------------------------------------------------
-  wire dose_low   = ~warn_a & ~warn_b;
-  wire hard_fault = ~onehot_ok | wd_fault | (mism & ~st[S_BC]);
-
-  assign clr = st[S_BC] & (bcnt == 9'd3) & mism;
-
-  always @(posedge clk or negedge rstn)
-    if (!rstn) begin
-      st     <= 6'b000001;
-      bcnt   <= 9'd0;
-      demo_q <= 1'b0;
-    end else if (hard_fault) begin
-      st <= 6'b100000;
-    end else begin
-      case (1'b1)
-        st[S_BT]: begin
-          bcnt <= bcnt + 9'd1;
-          if (bcnt == 9'd400) begin
-            bcnt   <= 9'd0;
-            demo_q <= dem_s[1];
-            st     <= (trip_a & trip_b) ? 6'b000010 : 6'b100000;
-          end
-        end
-        st[S_BC]: begin
-          bcnt <= bcnt + 9'd1;
-          if (bcnt == 9'd3) st <= mism ? 6'b000100 : 6'b100000;
-        end
-        st[S_STBY]: begin
-          if (trip_a | trip_b) st <= 6'b010000;
-          else if (arm_ok & chain_ok & dose_low & wd_armed & air_ok) st <= 6'b001000;
-        end
-        st[S_RUN]: begin
-          if (trip_a | trip_b) st <= 6'b010000;
-          else if (!chain_ok)  st <= 6'b000100;
-        end
-        st[S_TRIP]: begin
-          if (arm_ok & dose_low) st <= 6'b000100;
-        end
-        default: ;
-      endcase
-    end
-
-  // ------------------------------------------------------------------
-  // Dynamic valve permission: a two-flop ring that advances only while
-  // each channel, on its own evidence, agrees that running is safe.
-  // An external AC-coupled driver keeps the valve open only while
-  // valve_a / valve_b keep toggling (about 1 kHz, in quadrature).
-  // ------------------------------------------------------------------
-  reg  ph_a, ph_b;
-  wire run_ok = st[S_RUN] & onehot_ok & chain_ok & ~mism;
-  wire ok_a   = run_ok & ~trip_a;
-  wire ok_b   = run_ok & ~trip_b;
-
-  always @(posedge clk or negedge rstn)
-    if (!rstn) begin
-      ph_a <= 1'b0;
-      ph_b <= 1'b0;
-    end else if (!st[S_RUN]) begin
-      ph_a <= 1'b0;
-      ph_b <= 1'b0;
-    end else if (t_ring) begin
-      if (ok_a) ph_a <= ~ph_b;
-      if (ok_b) ph_b <= ph_a;
-    end
-
-  // ------------------------------------------------------------------
-  // Display and outputs
-  // ------------------------------------------------------------------
-  reg [6:0] seg;
+  // -------------------------------------------------------------- outputs
+  wire [3:0] digit = shw_s[0] ? units : tens;
+  wire       raw   = shw_s[1] | shw_s[0];
+  reg  [6:0] seg;
   always @(*) begin
-    if (st[S_FAULT] | ~onehot_ok) seg = 7'h71;  // F
-    else if (in_bist)             seg = 7'h7F;  // 8 (lamp test)
-    else if (st[S_TRIP])          seg = dose_low ? 7'h58 : 7'h39;  // c: may be re-armed, C: locked
-    else if (st[S_STBY] & ~air_ok) seg = 7'h73; // P (waiting for clean air)
+    if (~raw & leak)      seg = 7'h71;      // F: fuga (continuous leak)
+    else if (~raw & warn) seg = 7'h77;      // A: aviso (intermittent leak)
     else
-      case (acc_a[16:13])                       // dose in steps of 8192 (about TH/10)
-        4'd0:    seg = 7'h3F;
-        4'd1:    seg = 7'h06;
-        4'd2:    seg = 7'h5B;
-        4'd3:    seg = 7'h4F;
-        4'd4:    seg = 7'h66;
-        4'd5:    seg = 7'h6D;
-        4'd6:    seg = 7'h7D;
-        4'd7:    seg = 7'h07;
-        4'd8:    seg = 7'h7F;
-        4'd9:    seg = 7'h6F;
-        default: seg = 7'h77;                   // A
+      case (digit)
+        4'd0: seg = 7'h3F;
+        4'd1: seg = 7'h06;
+        4'd2: seg = 7'h5B;
+        4'd3: seg = 7'h4F;
+        4'd4: seg = 7'h66;
+        4'd5: seg = 7'h6D;
+        4'd6: seg = 7'h7D;
+        4'd7: seg = 7'h07;
+        4'd8: seg = 7'h7F;
+        4'd9: seg = 7'h6F;
+        default: seg = 7'h40;               // -
       endcase
   end
 
-  wire alarm = st[S_TRIP] & pre[12];            // 4 Hz beeping
-  wire fault = st[S_FAULT] | ~onehot_ok;
+  wire win_valid = busy & ~flush;
 
-  assign uo_out  = {st[S_RUN] & onehot_ok, seg};
-  assign uio_out = {fault, alarm, ph_b, ph_a, 4'b0000};
-  assign uio_oe  = 8'b1111_0000;
+  assign uo_out  = {wet, seg};
+  assign uio_out = {pre[14], win_valid & win[95], win_valid, tick,
+                    shut & shut_en, leak, warn, pul_d};
+  assign uio_oe  = 8'b1111_1111;
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, uio_in[7:4], 1'b0};
+  wire _unused = &{ena, uio_in, ui_in[7:6], 1'b0};
 
 endmodule
