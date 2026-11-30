@@ -93,7 +93,7 @@ is left without one: the count goes up by one every second.
 import time
 from ttboard.demoboard import DemoBoard
 tt = DemoBoard.get()
-tt.shuttle.tt_um_alan16253_gota.enable()
+tt.shuttle.tt_um_alan16523_gota.enable()
 tt.clock_project_PWM(32768)
 tt.uio_oe_pico.value = 0               # the chip drives all uio pins
 tt.ui_in.value = 0b000100              # DEMO = 1
